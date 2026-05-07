@@ -4,6 +4,7 @@ __pycache__/
 *.egg-info/
 dist/
 build/
+.venv/
 
 # Jupyter
 .ipynb_checkpoints/
@@ -20,3 +21,4 @@ data/*.csv
 # OS
 .DS_Store
 Thumbs.db
+.venv/
