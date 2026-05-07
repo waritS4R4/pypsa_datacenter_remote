@@ -1,0 +1,514 @@
+# SPDX-License-Identifier: MIT
+"""
+Optimization constraints for data center flexibility modeling.
+
+All constraints are standalone functions that take explicit parameters
+(no globals, no closures). The ``build_extra_functionality`` helper wires
+them together into a single callback compatible with PyPSA's
+``n.optimize(extra_functionality=...)``.
+"""
+
+import pypsa
+import pandas as pd
+from typing import Dict, List, Optional, Any
+
+
+# ============================================================================
+# Individual constraint functions
+# ============================================================================
+
+def cfe_constraint(
+    n: pypsa.Network,
+    dc_names: List[str],
+    clean_techs: List[str],
+    storage_charge_techs: List[str],
+    storage_discharge_techs: List[str],
+    penetration: float,
+    grid_cfe: Dict[str, pd.Series],
+    vl_carrier: str = "virtual_link",
+    dsm_carrier: str = "dsm",
+) -> None:
+    """
+    Hourly 24/7 carbon-free energy matching constraint.
+
+    For each DC and each timestep:
+
+        clean_gen + discharge*η - charge + import*CFE_grid - export
+            >= penetration * (load + net_flexibility_shift)
+
+    Parameters
+    ----------
+    n : pypsa.Network
+        Network with model already created (after ``n.optimize.create_model()``).
+    dc_names : list of str
+        Data center bus names.
+    clean_techs : list of str
+        Carrier names counted as clean generation (e.g. ["onwind", "solar"]).
+    storage_charge_techs : list of str
+        Charger link names (e.g. ["battery charger"]).
+    storage_discharge_techs : list of str
+        Discharger link names (e.g. ["battery discharger", "H2 Fuel Cell"]).
+    penetration : float
+        Target CFE fraction (1.0 = 100%).
+    grid_cfe : dict
+        {dc_name: pd.Series} of grid CFE time series per DC.
+    vl_carrier : str
+    dsm_carrier : str
+    """
+    vls = n.links[n.links.carrier == vl_carrier]
+    dsm = n.links[n.links.carrier == dsm_carrier]
+
+    for name in dc_names:
+        # Clean generation per timestep (sum over generators, keep snapshots)
+        gen_names = [f"{name} {g}" for g in clean_techs
+                     if f"{name} {g}" in n.generators.index]
+        gen_sum = (
+            n.model["Generator-p"].loc[:, gen_names].sum("name")
+            if gen_names else 0
+        )
+
+        # Storage discharge per timestep (with efficiency)
+        dis_names = [f"{name} {g}" for g in storage_discharge_techs
+                     if f"{name} {g}" in n.links.index]
+        discharge_sum = (
+            (n.model["Link-p"].loc[:, dis_names]
+             * n.links.loc[dis_names, "efficiency"]).sum("name")
+            if dis_names else 0
+        )
+
+        # Storage charge per timestep (negative: takes from DC bus)
+        chg_names = [f"{name} {g}" for g in storage_charge_techs
+                     if f"{name} {g}" in n.links.index]
+        charge_sum = (
+            -n.model["Link-p"].loc[:, chg_names].sum("name")
+            if chg_names else 0
+        )
+
+        # Grid import/export per timestep
+        ci_export = n.model["Link-p"].loc[:, [f"{name} export"]].sum("name")
+        ci_import = n.model["Link-p"].loc[:, [f"{name} import"]].sum("name")
+
+        grid_supply_cfe = grid_cfe.get(name, pd.Series(0.0, index=n.snapshots))
+
+        grid_sum = (
+            -ci_export
+            + ci_import * n.links.at[f"{name} import", "efficiency"]
+              * grid_supply_cfe
+        )
+
+        lhs = gen_sum + discharge_sum + charge_sum + grid_sum
+
+        # RHS: load per timestep + flexibility adjustments
+        load = n.loads_t.p_set[f"{name} load"]
+
+        # Virtual link shifts per timestep
+        vls_snd = vls.query("bus0==@name").index
+        vls_rec = vls.query("bus1==@name").index
+        snd = n.model["Link-p"].loc[:, vls_snd].sum("name") if len(vls_snd) else 0
+        rec = n.model["Link-p"].loc[:, vls_rec].sum("name") if len(vls_rec) else 0
+
+        # DSM shifts per timestep
+        dsm_delayin = dsm.query("bus0==@name").index
+        dsm_delayout = dsm.query("bus1==@name").index
+        delayin = n.model["Link-p"].loc[:, dsm_delayin].sum("name") if len(dsm_delayin) else 0
+        delayout = n.model["Link-p"].loc[:, dsm_delayout].sum("name") if len(dsm_delayout) else 0
+
+        flex = penetration * (rec - snd + delayout - delayin)
+
+        n.model.add_constraints(
+            lhs - flex >= penetration * load,
+            name=f"CFE_constraint_{name}",
+        )
+
+
+def spatial_shift_constraint(
+    n: pypsa.Network,
+    dc_names: List[str],
+    flexibility_pct: float,
+    vl_carrier: str = "virtual_link",
+) -> None:
+    """
+    Bound spatial (virtual link) load shifting to ±δ% of nominal load.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    flexibility_pct : float
+        Maximum deviation in percent (e.g. 20 means ±20%).
+    vl_carrier : str
+    """
+    delta = flexibility_pct / 100.0
+    vls = n.links[n.links.carrier == vl_carrier]
+
+    for name in dc_names:
+        vls_snd = vls.query("bus0==@name").index
+        vls_rec = vls.query("bus1==@name").index
+
+        snd = n.model["Link-p"].loc[:, vls_snd].sum("name")
+        rec = n.model["Link-p"].loc[:, vls_rec].sum("name")
+        load = n.loads_t.p_set[f"{name} load"]
+
+        rhs_up = load * delta
+        rhs_lo = -load * delta
+
+        n.model.add_constraints(rec - snd <= rhs_up, name=f"vl_limit-upper_{name}")
+        n.model.add_constraints(rec - snd >= rhs_lo, name=f"vl_limit-lower_{name}")
+
+
+def temporal_shift_constraint(
+    n: pypsa.Network,
+    dc_names: List[str],
+    flexibility_pct: float,
+    dsm_carrier: str = "dsm",
+) -> None:
+    """
+    Bound temporal (DSM) load shifting to ±δ% of nominal load.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    flexibility_pct : float
+    dsm_carrier : str
+    """
+    delta = flexibility_pct / 100.0
+    dsm = n.links[n.links.carrier == dsm_carrier]
+
+    for name in dc_names:
+        dsm_delayin = dsm.query("bus0==@name").index
+        dsm_delayout = dsm.query("bus1==@name").index
+
+        delayin = n.model["Link-p"].loc[:, dsm_delayin].sum("name")
+        delayout = n.model["Link-p"].loc[:, dsm_delayout].sum("name")
+
+        load = n.loads_t.p_set[f"{name} load"]
+        rhs_up = load * delta
+        rhs_lo = -load * delta
+
+        n.model.add_constraints(delayout - delayin <= rhs_up, name=f"DSM-upper_{name}")
+        n.model.add_constraints(delayout - delayin >= rhs_lo, name=f"DSM-lower_{name}")
+
+
+def combined_shift_constraint(
+    n: pypsa.Network,
+    dc_names: List[str],
+    flexibility_pct: float,
+    vl_carrier: str = "virtual_link",
+    dsm_carrier: str = "dsm",
+) -> None:
+    """
+    Joint bound on spatial + temporal shifting (shared flexibility budget).
+
+    The combined net deviation (VL + DSM) is bounded by ±δ% of load.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    flexibility_pct : float
+    vl_carrier : str
+    dsm_carrier : str
+    """
+    delta = flexibility_pct / 100.0
+    vls = n.links[n.links.carrier == vl_carrier]
+    dsm = n.links[n.links.carrier == dsm_carrier]
+
+    for name in dc_names:
+        vls_snd = vls.query("bus0==@name").index
+        vls_rec = vls.query("bus1==@name").index
+        dsm_delayin = dsm.query("bus0==@name").index
+        dsm_delayout = dsm.query("bus1==@name").index
+
+        snd = n.model["Link-p"].loc[:, vls_snd].sum("name")
+        rec = n.model["Link-p"].loc[:, vls_rec].sum("name")
+        delayin = n.model["Link-p"].loc[:, dsm_delayin].sum("name")
+        delayout = n.model["Link-p"].loc[:, dsm_delayout].sum("name")
+
+        load = n.loads_t.p_set[f"{name} load"]
+        rhs_up = load * delta
+        rhs_lo = -load * delta
+
+        n.model.add_constraints(
+            rec - snd + delayout - delayin <= rhs_up, name=f"DC-upper_{name}",
+        )
+        n.model.add_constraints(
+            rec - snd + delayout - delayin >= rhs_lo, name=f"DC-lower_{name}",
+        )
+
+
+def dsm_daily_conservation(
+    n: pypsa.Network,
+    dc_names: List[str],
+    dsm_carrier: str = "dsm",
+) -> None:
+    """
+    Daily energy balance for DSM: all deferred work completed within each day.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    dsm_carrier : str
+    """
+    dsm = n.links[n.links.carrier == dsm_carrier]
+
+    for name in dc_names:
+        dsm_delayin_idx = dsm.query("bus0==@name").index
+        dsm_delayout_idx = dsm.query("bus1==@name").index
+
+        # Note: DSM-delayin goes DC->DSM so bus0=DC, DSM-delayout goes DSM->DC so bus0=DSM
+        # The original code queries bus0 for delayout and bus1 for delayin:
+        #   dsm_link_delayout = dsm.query("bus0==@name") -> these are links FROM name (delayin)
+        #   dsm_link_delayin  = dsm.query("bus1==@name") -> these are links TO name (delayout)
+        # We follow the original naming convention here.
+        delayin_links = dsm.query("bus0==@name").index    # DC -> DSM (charge)
+        delayout_links = dsm.query("bus1==@name").index   # DSM -> DC (discharge)
+
+        delayout = n.model["Link-p"].loc[:, delayin_links].sum("name")
+        delayin = n.model["Link-p"].loc[:, delayout_links].sum("name")
+
+        daily_outs = delayout.groupby("snapshot.dayofyear").sum()
+        daily_ins = delayin.groupby("snapshot.dayofyear").sum()
+
+        n.model.add_constraints(
+            daily_outs - daily_ins == 0, name=f"DSM-conservation_{name}",
+        )
+
+
+def net_spatial_shift_zero(
+    n: pypsa.Network,
+    dc_names: List[str],
+    vl_carrier: str = "virtual_link",
+) -> None:
+    """
+    Annual balanced trade: each DC's total outflow must equal total inflow.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    vl_carrier : str
+    """
+    weights = n.snapshot_weightings["generators"]
+    vls = n.links[n.links.carrier == vl_carrier]
+
+    for name in dc_names:
+        vls_snd = vls.query("bus0==@name").index
+        vls_rec = vls.query("bus1==@name").index
+
+        snd = n.model["Link-p"].loc[:, vls_snd].sum("name")
+        rec = n.model["Link-p"].loc[:, vls_rec].sum("name")
+
+        n.model.add_constraints(snd.sum() == rec.sum(), name=f"netshift_{name}")
+
+
+def excess_export_constraint(
+    n: pypsa.Network,
+    dc_names: List[str],
+    excess_share: float = 0.0,
+) -> None:
+    """
+    Cap clean energy exports to grid to a fraction of total load.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    excess_share : float
+        Maximum share of load that can be exported (0.0 = no exports).
+    """
+    weights = n.snapshot_weightings["generators"]
+
+    for name in dc_names:
+        ci_export = n.model["Link-p"].loc[:, [f"{name} export"]]
+        excess = (ci_export * weights).sum()
+        total_load = (n.loads_t.p_set[f"{name} load"] * weights).sum()
+
+        n.model.add_constraints(
+            excess <= excess_share * total_load, name=f"Excess_constraint_{name}",
+        )
+
+
+def annual_res_constraint(
+    n: pypsa.Network,
+    dc_names: List[str],
+    penetration: float,
+    res_techs: Optional[List[str]] = None,
+) -> None:
+    """
+    Annual volume-based RES matching: total RES gen = target × total load.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    dc_names : list of str
+    penetration : float
+        Target fraction (1.0 = 100%).
+    res_techs : list of str, optional
+        Carriers to count as RES. Default: ["onwind", "solar"].
+    """
+    if res_techs is None:
+        res_techs = ["onwind", "solar"]
+    weights = n.snapshot_weightings["generators"]
+
+    for name in dc_names:
+        res_gens = [f"{name} {g}" for g in res_techs
+                    if f"{name} {g}" in n.generators.index]
+        lhs = (n.model["Generator-p"].loc[:, res_gens] * weights).sum()
+        total_load = (n.loads_t.p_set[f"{name} load"] * weights).sum()
+
+        n.model.add_constraints(
+            lhs == penetration * total_load,
+            name=f"100RES_annual_matching_{name}",
+        )
+
+
+def battery_parity_constraint(n: pypsa.Network) -> None:
+    """
+    Enforce charger_capacity = efficiency × discharger_capacity for all
+    extendable batteries.
+
+    Parameters
+    ----------
+    n : pypsa.Network
+    """
+    discharger_bool = n.links.index.str.contains("battery discharger")
+    charger_bool = n.links.index.str.contains("battery charger")
+
+    dischargers_ext = n.links[discharger_bool].query("p_nom_extendable").index
+    chargers_ext = n.links[charger_bool].query("p_nom_extendable").index
+
+    if not len(dischargers_ext) or not len(chargers_ext):
+        return
+
+    eff = n.links.efficiency[dischargers_ext].values
+    lhs = (
+        n.model["Link-p_nom"].loc[chargers_ext]
+        - n.model["Link-p_nom"].loc[dischargers_ext] * eff
+    )
+    n.model.add_constraints(lhs == 0, name="Link-charger_ratio")
+
+
+# ============================================================================
+# Builder: assemble extra_functionality callback
+# ============================================================================
+
+def build_extra_functionality(
+    dc_names: List[str],
+    *,
+    policy: str = "cfe",
+    penetration: float = 1.0,
+    flexibility_pct: float = 0.0,
+    clean_techs: Optional[List[str]] = None,
+    storage_charge_techs: Optional[List[str]] = None,
+    storage_discharge_techs: Optional[List[str]] = None,
+    grid_cfe: Optional[Dict[str, pd.Series]] = None,
+    excess_share: float = 0.0,
+    spatial_shifting: bool = True,
+    temporal_shifting: bool = True,
+    netshift_zero: bool = False,
+    res_techs: Optional[List[str]] = None,
+    vl_carrier: str = "virtual_link",
+    dsm_carrier: str = "dsm",
+):
+    """
+    Return an ``extra_functionality(n, snapshots)`` callback for PyPSA.
+
+    This wires together all relevant constraints based on policy and flags.
+
+    Parameters
+    ----------
+    dc_names : list of str
+        Data center bus names.
+    policy : str
+        "ref" (no target), "cfe" (hourly CFE matching), or "res" (annual RES).
+    penetration : float
+        Target fraction (1.0 = 100% for cfe100/res100).
+    flexibility_pct : float
+        Maximum load deviation in percent.
+    clean_techs : list of str
+        Carriers counted as clean for CFE constraint.
+    storage_charge_techs : list of str
+    storage_discharge_techs : list of str
+    grid_cfe : dict
+        {dc_name: pd.Series}. Can be updated between iterations.
+    excess_share : float
+    spatial_shifting : bool
+    temporal_shifting : bool
+    netshift_zero : bool
+    res_techs : list of str
+    vl_carrier : str
+    dsm_carrier : str
+
+    Returns
+    -------
+    callable
+        ``extra_functionality(n, snapshots)`` suitable for ``n.optimize()``.
+
+    Example
+    -------
+    >>> extra_func = build_extra_functionality(
+    ...     dc_names=["DC_Denmark", "DC_Germany"],
+    ...     policy="cfe", penetration=1.0, flexibility_pct=20,
+    ...     clean_techs=["onwind", "solar"],
+    ...     storage_charge_techs=["battery charger"],
+    ...     storage_discharge_techs=["battery discharger"],
+    ... )
+    >>> n.optimize(extra_functionality=extra_func, solver_name="highs")
+    """
+    if clean_techs is None:
+        clean_techs = ["onwind", "solar"]
+    if storage_charge_techs is None:
+        storage_charge_techs = []
+    if storage_discharge_techs is None:
+        storage_discharge_techs = []
+    if grid_cfe is None:
+        grid_cfe = {}
+    if res_techs is None:
+        res_techs = ["onwind", "solar"]
+
+    # The returned closure captures everything above by reference,
+    # so grid_cfe can be mutated between iterations.
+    def extra_functionality(n, snapshots):
+        battery_parity_constraint(n)
+
+        if policy == "ref":
+            pass
+        elif policy == "cfe":
+            cfe_constraint(
+                n, dc_names, clean_techs,
+                storage_charge_techs, storage_discharge_techs,
+                penetration, grid_cfe,
+                vl_carrier=vl_carrier, dsm_carrier=dsm_carrier,
+            )
+            excess_export_constraint(n, dc_names, excess_share)
+
+            if spatial_shifting and temporal_shifting:
+                combined_shift_constraint(
+                    n, dc_names, flexibility_pct,
+                    vl_carrier=vl_carrier, dsm_carrier=dsm_carrier,
+                )
+            elif spatial_shifting:
+                spatial_shift_constraint(
+                    n, dc_names, flexibility_pct, vl_carrier=vl_carrier,
+                )
+            elif temporal_shifting:
+                temporal_shift_constraint(
+                    n, dc_names, flexibility_pct, dsm_carrier=dsm_carrier,
+                )
+
+            if temporal_shifting:
+                dsm_daily_conservation(n, dc_names, dsm_carrier=dsm_carrier)
+            if netshift_zero:
+                net_spatial_shift_zero(n, dc_names, vl_carrier=vl_carrier)
+
+        elif policy == "res":
+            annual_res_constraint(n, dc_names, penetration, res_techs)
+            excess_export_constraint(n, dc_names, excess_share)
+        else:
+            raise ValueError(
+                f"Unknown policy '{policy}'. Use 'ref', 'cfe', or 'res'."
+            )
+
+    return extra_functionality

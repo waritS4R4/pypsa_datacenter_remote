@@ -1,0 +1,24 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pypsa_datacenter"
+version = "0.1.0"
+description = "Reusable data center flexibility modeling for PyPSA"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = [
+    "pypsa>=0.25",
+    "pandas",
+    "numpy",
+]
+
+[project.optional-dependencies]
+ukpn = ["requests"]
+
+[tool.setuptools]
+packages = ["pypsa_datacenter"]
+
+[tool.setuptools.package-dir]
+pypsa_datacenter = "."

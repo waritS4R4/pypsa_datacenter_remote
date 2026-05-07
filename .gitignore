@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE / Editor
+.copilot/
+.vscode/
+*.swp
+*.swo
+
+# Data (large CSVs — keep .md docs)
+data/*.csv
+
+# OS
+.DS_Store
+Thumbs.db
