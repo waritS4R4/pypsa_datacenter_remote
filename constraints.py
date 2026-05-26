@@ -13,6 +13,20 @@ import pandas as pd
 from typing import Dict, List, Optional, Any
 
 
+def _sum_component(expr):
+    """Sum a Linopy expression over its component dimension."""
+    component_dims = [dim for dim in expr.dims if dim != "snapshot"]
+    return expr.sum(component_dims[0]) if component_dims else expr
+
+
+def _sum_model_var(n: pypsa.Network, var_name: str, names) -> Any:
+    """Select component variables and sum over PyPSA's version-specific dim."""
+    names = list(names)
+    if not names:
+        return 0
+    return _sum_component(n.model[var_name].loc[:, names])
+
+
 # ============================================================================
 # Individual constraint functions
 # ============================================================================
@@ -63,7 +77,7 @@ def cfe_constraint(
         gen_names = [f"{name} {g}" for g in clean_techs
                      if f"{name} {g}" in n.generators.index]
         gen_sum = (
-            n.model["Generator-p"].loc[:, gen_names].sum("name")
+            _sum_model_var(n, "Generator-p", gen_names)
             if gen_names else 0
         )
 
@@ -71,8 +85,10 @@ def cfe_constraint(
         dis_names = [f"{name} {g}" for g in storage_discharge_techs
                      if f"{name} {g}" in n.links.index]
         discharge_sum = (
-            (n.model["Link-p"].loc[:, dis_names]
-             * n.links.loc[dis_names, "efficiency"]).sum("name")
+            _sum_component(
+                n.model["Link-p"].loc[:, dis_names]
+                * n.links.loc[dis_names, "efficiency"]
+            )
             if dis_names else 0
         )
 
@@ -80,13 +96,13 @@ def cfe_constraint(
         chg_names = [f"{name} {g}" for g in storage_charge_techs
                      if f"{name} {g}" in n.links.index]
         charge_sum = (
-            -n.model["Link-p"].loc[:, chg_names].sum("name")
+            -_sum_model_var(n, "Link-p", chg_names)
             if chg_names else 0
         )
 
         # Grid import/export per timestep
-        ci_export = n.model["Link-p"].loc[:, [f"{name} export"]].sum("name")
-        ci_import = n.model["Link-p"].loc[:, [f"{name} import"]].sum("name")
+        ci_export = _sum_model_var(n, "Link-p", [f"{name} export"])
+        ci_import = _sum_model_var(n, "Link-p", [f"{name} import"])
 
         grid_supply_cfe = grid_cfe.get(name, pd.Series(0.0, index=n.snapshots))
 
@@ -104,16 +120,16 @@ def cfe_constraint(
         # Virtual link shifts per timestep
         vls_snd = vls.query("bus0==@name").index
         vls_rec = vls.query("bus1==@name").index
-        snd = n.model["Link-p"].loc[:, vls_snd].sum("name") if len(vls_snd) else 0
-        rec = n.model["Link-p"].loc[:, vls_rec].sum("name") if len(vls_rec) else 0
+        snd = _sum_model_var(n, "Link-p", vls_snd)
+        rec = _sum_model_var(n, "Link-p", vls_rec)
 
         # DSM shifts per timestep
         dsm_delayin = dsm.query("bus0==@name").index
         dsm_delayout = dsm.query("bus1==@name").index
-        delayin = n.model["Link-p"].loc[:, dsm_delayin].sum("name") if len(dsm_delayin) else 0
-        delayout = n.model["Link-p"].loc[:, dsm_delayout].sum("name") if len(dsm_delayout) else 0
+        delayin = _sum_model_var(n, "Link-p", dsm_delayin)
+        delayout = _sum_model_var(n, "Link-p", dsm_delayout)
 
-        flex = penetration * (rec - snd + delayout - delayin)
+        flex = penetration * (rec - snd + delayin - delayout)
 
         n.model.add_constraints(
             lhs - flex >= penetration * load,
@@ -145,8 +161,8 @@ def spatial_shift_constraint(
         vls_snd = vls.query("bus0==@name").index
         vls_rec = vls.query("bus1==@name").index
 
-        snd = n.model["Link-p"].loc[:, vls_snd].sum("name")
-        rec = n.model["Link-p"].loc[:, vls_rec].sum("name")
+        snd = _sum_model_var(n, "Link-p", vls_snd)
+        rec = _sum_model_var(n, "Link-p", vls_rec)
         load = n.loads_t.p_set[f"{name} load"]
 
         rhs_up = load * delta
@@ -179,15 +195,15 @@ def temporal_shift_constraint(
         dsm_delayin = dsm.query("bus0==@name").index
         dsm_delayout = dsm.query("bus1==@name").index
 
-        delayin = n.model["Link-p"].loc[:, dsm_delayin].sum("name")
-        delayout = n.model["Link-p"].loc[:, dsm_delayout].sum("name")
+        delayin = _sum_model_var(n, "Link-p", dsm_delayin)
+        delayout = _sum_model_var(n, "Link-p", dsm_delayout)
 
         load = n.loads_t.p_set[f"{name} load"]
         rhs_up = load * delta
         rhs_lo = -load * delta
 
-        n.model.add_constraints(delayout - delayin <= rhs_up, name=f"DSM-upper_{name}")
-        n.model.add_constraints(delayout - delayin >= rhs_lo, name=f"DSM-lower_{name}")
+        n.model.add_constraints(delayin - delayout <= rhs_up, name=f"DSM-upper_{name}")
+        n.model.add_constraints(delayin - delayout >= rhs_lo, name=f"DSM-lower_{name}")
 
 
 def combined_shift_constraint(
@@ -220,20 +236,20 @@ def combined_shift_constraint(
         dsm_delayin = dsm.query("bus0==@name").index
         dsm_delayout = dsm.query("bus1==@name").index
 
-        snd = n.model["Link-p"].loc[:, vls_snd].sum("name")
-        rec = n.model["Link-p"].loc[:, vls_rec].sum("name")
-        delayin = n.model["Link-p"].loc[:, dsm_delayin].sum("name")
-        delayout = n.model["Link-p"].loc[:, dsm_delayout].sum("name")
+        snd = _sum_model_var(n, "Link-p", vls_snd)
+        rec = _sum_model_var(n, "Link-p", vls_rec)
+        delayin = _sum_model_var(n, "Link-p", dsm_delayin)
+        delayout = _sum_model_var(n, "Link-p", dsm_delayout)
 
         load = n.loads_t.p_set[f"{name} load"]
         rhs_up = load * delta
         rhs_lo = -load * delta
 
         n.model.add_constraints(
-            rec - snd + delayout - delayin <= rhs_up, name=f"DC-upper_{name}",
+            rec - snd + delayin - delayout <= rhs_up, name=f"DC-upper_{name}",
         )
         n.model.add_constraints(
-            rec - snd + delayout - delayin >= rhs_lo, name=f"DC-lower_{name}",
+            rec - snd + delayin - delayout >= rhs_lo, name=f"DC-lower_{name}",
         )
 
 
@@ -254,25 +270,17 @@ def dsm_daily_conservation(
     dsm = n.links[n.links.carrier == dsm_carrier]
 
     for name in dc_names:
-        dsm_delayin_idx = dsm.query("bus0==@name").index
-        dsm_delayout_idx = dsm.query("bus1==@name").index
-
-        # Note: DSM-delayin goes DC->DSM so bus0=DC, DSM-delayout goes DSM->DC so bus0=DSM
-        # The original code queries bus0 for delayout and bus1 for delayin:
-        #   dsm_link_delayout = dsm.query("bus0==@name") -> these are links FROM name (delayin)
-        #   dsm_link_delayin  = dsm.query("bus1==@name") -> these are links TO name (delayout)
-        # We follow the original naming convention here.
         delayin_links = dsm.query("bus0==@name").index    # DC -> DSM (charge)
         delayout_links = dsm.query("bus1==@name").index   # DSM -> DC (discharge)
 
-        delayout = n.model["Link-p"].loc[:, delayin_links].sum("name")
-        delayin = n.model["Link-p"].loc[:, delayout_links].sum("name")
+        delayin = _sum_model_var(n, "Link-p", delayin_links)
+        delayout = _sum_model_var(n, "Link-p", delayout_links)
 
-        daily_outs = delayout.groupby("snapshot.dayofyear").sum()
         daily_ins = delayin.groupby("snapshot.dayofyear").sum()
+        daily_outs = delayout.groupby("snapshot.dayofyear").sum()
 
         n.model.add_constraints(
-            daily_outs - daily_ins == 0, name=f"DSM-conservation_{name}",
+            daily_ins - daily_outs == 0, name=f"DSM-conservation_{name}",
         )
 
 
@@ -297,8 +305,8 @@ def net_spatial_shift_zero(
         vls_snd = vls.query("bus0==@name").index
         vls_rec = vls.query("bus1==@name").index
 
-        snd = n.model["Link-p"].loc[:, vls_snd].sum("name")
-        rec = n.model["Link-p"].loc[:, vls_rec].sum("name")
+        snd = _sum_model_var(n, "Link-p", vls_snd)
+        rec = _sum_model_var(n, "Link-p", vls_rec)
 
         n.model.add_constraints(snd.sum() == rec.sum(), name=f"netshift_{name}")
 

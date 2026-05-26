@@ -175,6 +175,7 @@ def add_datacenter(
             carrier="battery charger",
             efficiency=bp.get("charger_efficiency", 0.95),
             capital_cost=bp.get("capital_cost_power", 0),
+            marginal_cost=1e-4,
             p_nom_extendable=extendable,
             lifetime=bp.get("lifetime", 15),
         )
@@ -182,7 +183,9 @@ def add_datacenter(
             "Link", f"{name} battery discharger",
             bus0=f"{name} battery", bus1=name,
             carrier="battery discharger",
-            efficiency=bp.get("discharger_efficiency", 0.95),
+            efficiency=bp.get("charger_efficiency", 0.95),
+            capital_cost=bp.get("capital_cost_power", 0),
+            marginal_cost=1e-4,
             p_nom_extendable=extendable,
             lifetime=bp.get("lifetime", 15),
         )
@@ -331,8 +334,11 @@ def revert_link_signs(
     dsm_carrier: str = "dsm",
 ) -> None:
     """
-    Set ``sign = -1`` on virtual-link and DSM links so they contribute
+    Set ``sign = -1`` on virtual workload-shifting links so they contribute
     correctly to nodal balance, and ``sign = 1`` on everything else.
+
+    DSM links intentionally keep the standard link sign. Their net temporal
+    load shift is represented in constraints as delay-in minus delay-out.
 
     Must be called **after** add_virtual_links / add_dsm and **before** solving.
 
@@ -342,7 +348,7 @@ def revert_link_signs(
     vl_carrier : str
     dsm_carrier : str
     """
-    mask = (n.links.carrier == vl_carrier) | (n.links.carrier == dsm_carrier)
+    mask = n.links.carrier == vl_carrier
     n.links.loc[mask, "sign"] = -1
     n.links.loc[~mask, "sign"] = 1
 
@@ -416,7 +422,7 @@ def _default_battery_params(n: pypsa.Network, grid_bus: str) -> dict:
     """Best-effort defaults from the network, or sensible hardcoded values."""
     params = {
         "capital_cost_energy": 150_000,  # EUR/MWh
-        "capital_cost_power": 0,
+        "capital_cost_power": 50_000, #this was initially zero
         "charger_efficiency": 0.95,
         "discharger_efficiency": 0.95,
         "lifetime": 15,
