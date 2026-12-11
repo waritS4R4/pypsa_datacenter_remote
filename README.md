@@ -146,6 +146,7 @@ See the [`examples/`](examples/) folder:
 - [`cfe_single_dc.ipynb`](examples/cfe_single_dc.ipynb) — single-DC CFE comparison  
 - [`dc_flexibility.ipynb`](examples/dc_flexibility.ipynb) — temporal and spatial flexibility without CFE  
 - [`profile_comparison.ipynb`](examples/profile_comparison.ipynb) — UKPN load profiles × policy comparison  
+- [`ukpn_profiles.ipynb`](notebooks/ukpn_profiles.ipynb) — import UKPN profiles into a PyPSA network or script
 
 Pre-run notebooks with outputs are in [`examples/executed/`](examples/executed/).
 

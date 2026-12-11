@@ -41,6 +41,11 @@ def add_datacenter(
     import_marginal_cost: float = 0.001,
     export_marginal_cost: float = 0.1,
     subtract_from_grid_load: bool = True,
+    connection_allocation: bool = False,
+    integrated_study: bool = False,
+    dc_min_capacity_mw = 500,
+    dc_max_capacity_mw = 6000.0,
+    flexibility_pct: float = 0.0,
 ) -> None:
     """
     Add a data center subsystem to the network.
@@ -95,16 +100,38 @@ def add_datacenter(
         Marginal cost on grid export link (EUR/MWh).
     subtract_from_grid_load : bool
         If True, subtract DC load from the grid bus load (avoids double-counting).
+    connection_allocation : bool
+        If True, the DC capacity is an optimizable PyPSA Generator ``p_nom``
+        rather than a fixed Load. The generator is forced to consume
+        electricity according to the DC profile, i.e. its dispatch is
+        ``-P_DC * profile``. This is intended for continuous zonal DC
+        capacity-allocation studies. In this mode ``load_mw`` is only used
+        as the reference capacity for a supplied ``custom_profile``; for
+        built-in profiles a unit-MW profile is generated automatically.
+    flexibility_pct : float
+        Allowed dispatch deviation around the DC profile, in percent
+        (e.g. 20 means ±20%). Use the same value as
+        ``build_extra_functionality(..., flexibility_pct=...)``.
     """
-    if clean_techs is None:
-        clean_techs = ["onwind", "solar"]
+
+    # default clean techs is none becasue it is not considered in this study
+    # if clean_techs is None:
+    #     # clean_techs = ["onwind", "solar"]
+    #     clean_techs = []
     if storage_techs is None:
         storage_techs = []
 
+    if connection_allocation:
+        flexibility_pct = 0.0
+    else: # for flex_study only and integrated study    
+        flexibility_pct = float(flexibility_pct)
+        if flexibility_pct < 0:
+            raise ValueError("flexibility_pct must be non-negative.")
+    
     # --- Bus ---
     n.add("Bus", name)
 
-    # --- Import / Export links ---
+    # --- Import / Export links --- 
     n.add(
         "Link", f"{name} import",
         bus0=grid_bus, bus1=name,
@@ -116,25 +143,97 @@ def add_datacenter(
         p_nom=1e6, marginal_cost=export_marginal_cost,
     )
 
-    # --- Load ---
-    if custom_profile is not None:
-        profile = custom_profile
+    # --- DC demand ---
+    if connection_allocation or integrated_study:
+    # P_DC = optimised electrical capacity at the predetermined bus.
+    #
+    # Generator dispatch follows the profile-scaled capacity within the
+    # configured flexibility range. The matching constraint is added by
+    # build_extra_functionality.
+
+        if custom_profile is not None:
+            
+            # custom_profile is a MW profile corresponding to load_mw.
+            if load_mw <= 0:
+                raise ValueError(
+                    "load_mw must be > 0 when connection_allocation=True "
+                    "and custom_profile is supplied."
+                )
+
+            profile = pd.Series(
+                custom_profile, index=n.snapshots, dtype=float
+            )
+            profile_pu = profile / load_mw
+
+        else:
+            # Assumes load_profile returns demand in MW for the supplied
+            # load_mw. Divide by the reference capacity to obtain per-unit.
+            reference_capacity_mw = 100.0
+
+            profile = load_profile(
+                n,
+                load_mw=reference_capacity_mw,
+                profile_shape=profile_shape,
+            )
+            profile_pu = (
+                pd.Series(profile, index=n.snapshots, dtype=float)
+                / reference_capacity_mw
+            )
+
+        if (
+            profile_pu.isna().any()
+            or profile_pu.isin([float("inf"), float("-inf")]).any()
+            or (profile_pu < 0).any()
+        ):
+            raise ValueError(
+                f"DC profile for '{name}' must contain finite, "
+                "non-negative values."
+            )
+
+        if (profile_pu > 1.0 + 1e-9).any():
+            raise ValueError(
+                f"DC profile for '{name}' exceeds 1 p.u.; "
+                "check the reference capacity and profile normalisation."
+            )
+
+        n.add(
+            "Generator",
+            f"{name} load",
+            carrier="data_center load",
+            bus=name,   
+            sign=-1,
+            p_nom_extendable=True,
+            p_nom_min=dc_min_capacity_mw,
+            p_nom_max=dc_max_capacity_mw,
+            p_min_pu=profile_pu * (1 - flexibility_pct / 100.0),
+            p_max_pu=profile_pu * (1 + flexibility_pct / 100.0),
+            capital_cost=0.0,
+            marginal_cost=0.0,     # Supply costs are already in the network objective
+        )
+
+        print(f"dc_min_capacity_mw: {dc_min_capacity_mw}, dc_max_capacity_mw: {dc_max_capacity_mw}")
+        print(f"Added negative generator for dc representation '{name} load' with profile {profile_pu.values} p.u.")
     else:
-        profile = load_profile(n, load_mw=load_mw, profile_shape=profile_shape)
+        # Existing behaviour: fixed DC demand represented by a Load.
+        if custom_profile is not None:
+            profile = custom_profile
+        else:
+            profile = load_profile(n, load_mw=load_mw, profile_shape=profile_shape)
 
-    n.add(
-        "Load", f"{name} load",
-        carrier="electricity", bus=name,
-        p_set=profile,
-    )
+        n.add(
+            "Load", f"{name} load",
+            carrier="data_center load", bus=name,
+            p_set=profile,
+        )
 
-    # Subtract from grid bus to avoid double-counting
-    if subtract_from_grid_load and grid_bus in n.loads_t.p_set.columns:
-        grid_load_name = n.loads.index[n.loads.bus == grid_bus]
-        if len(grid_load_name):
-            grid_load_name = grid_load_name[0]
-            n.loads_t.p_set[grid_load_name] -= n.loads_t.p_set[f"{name} load"]
+        # Subtract fixed DC demand from the grid bus to avoid double-counting.
+        if subtract_from_grid_load and grid_bus in n.loads_t.p_set.columns:
+            grid_load_name = n.loads.index[n.loads.bus == grid_bus]
+            if len(grid_load_name):
+                grid_load_name = grid_load_name[0]
+                n.loads_t.p_set[grid_load_name] -= n.loads_t.p_set[f"{name} load"]
 
+    
     # --- RES generators ---
     for carrier in clean_techs:
         # Availability profile
@@ -224,6 +323,7 @@ def add_datacenter(
         )
 
 
+
 # ============================================================================
 # Spatial flexibility — virtual links
 # ============================================================================
@@ -234,7 +334,7 @@ def add_virtual_links(
     *,
     carrier: str = "virtual_link",
     marginal_cost: float = 1e-5,
-    p_nom: float = 1e6,
+    p_nom: float = 1e9,
 ) -> None:
     """
     Add lossless virtual links between all pairs of data centers.
@@ -275,8 +375,8 @@ def add_dsm(
     *,
     carrier: str = "dsm",
     marginal_cost: float = 1e-5,
-    e_nom: float = 1e6,
-    p_nom: float = 1e6,
+    e_nom: float = 1e9,
+    p_nom: float = 1e9,
 ) -> None:
     """
     Add demand-side management (temporal shifting) components for each DC.
@@ -348,8 +448,8 @@ def revert_link_signs(
     vl_carrier : str
     dsm_carrier : str
     """
-    mask = n.links.carrier == vl_carrier
-    n.links.loc[mask, "sign"] = -1
+    mask = n.links.carrier == vl_carrier   # check if the link is a virtual link
+    n.links.loc[mask, "sign"] = -1 # if is VL make sign be -1
     n.links.loc[~mask, "sign"] = 1
 
 
